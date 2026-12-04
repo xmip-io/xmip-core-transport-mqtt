@@ -1,6 +1,6 @@
 # xmip-core-transport-mqtt
 
-MQTT transport: one PUBLISH is one Stream, the topic beside it; a Location subscribes or publishes through a broker, or accepts clients directly. MQTT 3.1.1 at QoS 0 and 1. A technology of [xmip-core-transport](https://github.com/IlleNilsson/xmip-core-transport).
+MQTT transport: one PUBLISH is one Stream, the topic beside it; a Location subscribes or publishes through a broker, or accepts clients directly. MQTT 3.1.1 at QoS 0 and 1. A technology of [xmip-core-transport](https://github.com/xmip-io/xmip-core-transport).
 
 A packet's remaining length may say up to 256 MiB; what a peer says is held to the 64 MiB Xmip reads in one body (`net::MAX_BODY`, through `net::ceiling::within`) before any of it is allocated.
 
@@ -14,7 +14,7 @@ A `QoS` 1 delivery is acknowledged after the runtime's whole receive cycle, not 
 
 A Receive Location's subscription and a Send Location's publisher never present the same client identifier: a broker lets go of a connection when another presents its identifier, and finds a kept session by it. Where the `client_id` setting is left out, the identifier is derived from the Location's configuration (`client_id::derived`): `xmip`, then `r` for a Receive Location or `s` for a Send Location, then the first nine bytes of the SHA-256 of the broker address and the topic as configured, joined by a line feed, in lower-case hex — 23 characters of `[0-9a-z]`, the most MQTT 3.1.1 obliges a broker to accept (section 3.1.3.1). The same configuration presents the same identifier on every start, so a receive finds its kept session again; nothing is read from a Location's name. A Location that sets `client_id` presents that, on the side it is configured for. Until 2026-10-02 every Location presented `xmip`. **A `QoS` 0 delivery is at-most-once**: the protocol has no acknowledgement for it, and the broker keeps nothing to send again, so a crash before it is durable loses it. `Session` reports a PUBACK as `Event::PubAcked` and delivers at `QoS` 1 with `Session::deliver_at_least_once`. Until 2026-10-02 a delivery was PUBACKed as it was read.
 
-A send target is read by `net::Target` in [xmip-core-library-net](https://github.com/IlleNilsson/xmip-core-library-net), the one reading of a URI every technology calls: scheme, authority, path and decoded query. Until 2026-09-28 it was read through the transport capability's `socket::target`, which split it on its first slash and left the query in the path.
+A send target is read by `net::Target` in [xmip-core-library-net](https://github.com/xmip-io/xmip-core-library-net), the one reading of a URI every technology calls: scheme, authority, path and decoded query. Until 2026-09-28 it was read through the transport capability's `socket::target`, which split it on its first slash and left the query in the path.
 
 A Send Location publishes to the topic its `topic` setting names, on the broker its address names: it sends to the empty target (`Configured::own_target`, `transport::destination::OWN`), which `transport::destination::on_server` reads as that topic. A target naming another still wins — `plant/5`, or `mqtt://host:1883/plant/5` (ADR-0064, amendment 2026-11-10).
 
@@ -25,4 +25,4 @@ What a Location of this technology is configured with is two `const`s in its `de
 ## Verification
 
 The included workflow is manual-only and calls the versioned shared workflow at
-`IlleNilsson/.github@v1`.
+`xmip-io/.github@v1`.

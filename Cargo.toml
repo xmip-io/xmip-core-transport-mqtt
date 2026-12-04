@@ -3,7 +3,7 @@ name = "xmip-core-transport-mqtt"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository = "https://github.com/IlleNilsson/xmip-core-transport-mqtt"
+repository = "https://github.com/xmip-io/xmip-core-transport-mqtt"
 description = "MQTT transport: one PUBLISH is one Stream, the topic beside it; a Location subscribes or publishes through a broker, or accepts clients directly. MQTT 3.1.1 at QoS 0 and 1. A xmip-core-transport technology."
 publish.workspace = true
 
