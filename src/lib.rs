@@ -83,9 +83,10 @@ pub struct MqttTransport {
     /// else each side's is derived ([`client_id::derived`]).
     client_id: Option<String>,
     login: Option<Login>,
-    /// The secret its Location names, whose password the login presents,
-    /// read at each connection (ADR-0019, amendment 2026-10-29).
-    secret: Option<transport::Secured>,
+    /// The identity its Location presents — its own secret or a Party's
+    /// `password` identity — whose password the login presents, read at
+    /// each connection (ADR-0019, amendments 2026-10-29 and 2026-12-03).
+    presenting: Option<transport::Presenting>,
     timeout: Option<Duration>,
     /// The clients a send publishes on, connected once per broker and kept.
     clients: Pool<Client>,
@@ -105,7 +106,7 @@ impl MqttTransport {
             qos: 1,
             client_id: None,
             login: None,
-            secret: None,
+            presenting: None,
             timeout: None,
             clients: Pool::new(),
             subscriptions: Pool::new(),
@@ -135,7 +136,14 @@ impl MqttTransport {
             login: self
                 .login
                 .as_ref()
-                .map(|login| transport::secured::logged_in(login, self.secret.as_ref(), "mqtt"))
+                .map(|login| {
+                    transport::presenting::logged_in(
+                        login,
+                        self.presenting.as_ref(),
+                        &transport::Channel::clear(),
+                        "mqtt",
+                    )
+                })
                 .transpose()?,
         })
     }
@@ -195,14 +203,17 @@ impl Configured for MqttTransport {
         Ok(transport)
     }
 
-    /// The password the Location's secret holds, beside its `username`,
-    /// read at each connection. MQTT 3.1.1 sends no password without a
-    /// user name (section 3.1.2.9), so a secret named without one is refused.
-    fn secured_by(mut self, secret: transport::Secured) -> Result<Self> {
-        if self.login.is_none() {
-            return Err(transport::secured::without_user(&secret, "username"));
-        }
-        self.secret = Some(secret);
+    /// CONNECT presents a user name and its password.
+    const FRAMES: &'static [transport::Frame] = &[transport::Frame::Login];
+
+    /// The password the identity presents, beside the user name a Party's
+    /// identity names, else the Location's `username`, read at each
+    /// connection. MQTT 3.1.1 sends no password without a user name
+    /// (section 3.1.2.9), so the Location's own secret named without one is
+    /// refused.
+    fn presenting(mut self, presenting: transport::Presenting) -> Result<Self> {
+        self.login = transport::presenting::login_for(self.login.take(), &presenting, "username")?;
+        self.presenting = Some(presenting);
         Ok(self)
     }
 }
@@ -695,7 +706,7 @@ mod tests {
         let far_end = MqttTransport::new("127.0.0.1:0", "probe").timing_out_after(secs(5));
         let (listener, address) = far_end.bind().expect("binding");
         let near = located(&address, Applies::Send, Some("party"))
-            .secured_by(kept.secured("partner-x.mqtt"))
+            .presenting(kept.presenting("partner-x.mqtt"))
             .expect("kept");
         let refused = near.send("sensor/1", b"none").expect_err("not set");
         assert!(
@@ -767,13 +778,30 @@ mod tests {
         let subscribed = Some(Event::Subscribed(vec!["probe".to_string()]));
         let receiving = presents(|address| {
             let near = located(address, Applies::Receive, Some("party"))
-                .secured_by(kept.secured("partner-x.mqtt"))
+                .presenting(kept.presenting("partner-x.mqtt"))
                 .expect("kept");
             let _ = near.receive();
         });
         assert_eq!(
             receiving,
-            (Some(Login::new("party", drawn)), subscribed.clone())
+            (Some(Login::new("party", drawn.clone())), subscribed.clone())
+        );
+        // A Party's identity names the user name itself, so the Location
+        // names none, and its secret is never said of it.
+        let party = kept.party(
+            "party-x",
+            &[(transport::Frame::Login, "party-x-device", "partner-x.mqtt")],
+        );
+        assert!(!format!("{party:?}").contains(&drawn), "never its secret");
+        let by_party = presents(|address| {
+            let near = located(address, Applies::Receive, None)
+                .presenting(party.clone())
+                .expect("the Party names its user");
+            let _ = near.receive();
+        });
+        assert_eq!(
+            by_party.0,
+            Some(Login::new("party-x-device", drawn.clone()))
         );
         let alone = presents(|address| {
             let _ = located(address, Applies::Send, Some("party")).connect();
@@ -819,7 +847,7 @@ mod tests {
     fn a_secret_named_without_a_user_name_is_refused() {
         let kept = std::sync::Arc::new(transport::secured::Kept::default());
         let refused = located("broker:1883", Applies::Send, None)
-            .secured_by(kept.secured("partner-x.mqtt"))
+            .presenting(kept.presenting("partner-x.mqtt"))
             .err()
             .expect("no user name");
         assert!(!refused.retryable, "{refused}");
