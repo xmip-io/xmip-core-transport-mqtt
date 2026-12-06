@@ -6,9 +6,9 @@
 //! MQTT is the sensor's protocol: a broker in the middle, clients that publish
 //! and subscribe by topic, over TCP on port 1883. A Receive Location connects
 //! to the broker, subscribes to a filter and takes what the broker delivers;
-//! a Send Location connects and publishes. Either may instead accept clients
-//! directly through [`Session`], which is one client's worth of broker — the
-//! shape a device that publishes straight to Xmip needs, and no more.
+//! a Send Location connects and publishes. [`Session`] is one client's
+//! worth of broker, the far end a test stands up (ADR-0051); no Location
+//! accepts clients through it.
 //!
 //! A `QoS` 1 delivery is acknowledged after the runtime's receive cycle:
 //! PUBACK when it accepted it, and when it refused it too — MQTT 3.1.1 has
@@ -25,8 +25,8 @@
 //!
 //! What is here is MQTT 3.1.1 at `QoS` 0 and 1. `QoS` 2 is a Journey's
 //! exactly-once wearing a packet's clothes (ADR-0013 4c) and is not spoken.
-//! TLS is `xmip-core-library-tls`'s, per ADR-0033, and joins here when it
-//! reaches the socket.
+//! No TLS is spoken yet: this crate links no `xmip-core-library-tls`, the
+//! one TLS it would take (ADR-0033; open problem 278).
 //!
 //! The origin URI carries what the packet knew:
 //! `mqtt://broker/topic?qos=1`.
