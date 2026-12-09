@@ -384,16 +384,13 @@ mod tests {
 
     #[test]
     fn mqtt_declares_its_settings_and_reads_through_them() {
-        use xcore::settings::Given;
-        assert_eq!(MqttTransport::SETTINGS.problems(), [] as [String; 0]);
+        use xcore::settings::{Given, given};
+        MqttTransport::SETTINGS.assert_sound();
         let given = [
-            (
-                "topic".to_string(),
-                Given::Text("plant/+/temperature".to_string()),
-            ),
+            given("topic", "plant/+/temperature"),
             ("qos".to_string(), Given::Integer(0)),
-            ("client_id".to_string(), Given::Text("line-4".to_string())),
-            ("timeout".to_string(), Given::Text("5s".to_string())),
+            given("client_id", "line-4"),
+            given("timeout", "5s"),
         ];
         let built = MqttTransport::open("broker:1883", Applies::Receive, &given).expect("built");
         assert_eq!(built.broker, "broker:1883");
@@ -440,15 +437,12 @@ mod tests {
 
     #[test]
     fn a_send_location_publishes_to_its_topic_and_a_target_naming_another_wins() {
-        use xcore::settings::Given;
+        use xcore::settings::given;
         let far_end = MqttTransport::new("127.0.0.1:0", "probe").timing_out_after(secs(2));
         let (listener, address) = far_end.bind().expect("binding");
         let location = format!("mqtt://{address}");
         let sender = std::thread::spawn(move || {
-            let given = [
-                ("topic".to_string(), Given::Text("plant/4".to_string())),
-                ("timeout".to_string(), Given::Text("2s".to_string())),
-            ];
+            let given = [given("topic", "plant/4"), given("timeout", "2s")];
             let near = MqttTransport::open(&location, Applies::Send, &given)?;
             near.send(MqttTransport::own_target(&location), b"own")?;
             near.send("plant/5", b"other")
@@ -861,15 +855,12 @@ mod tests {
     /// A Location of `address` on `side`, its topic `probe`, logging in as
     /// `username` where one is given.
     fn located(address: &str, side: Applies, username: Option<&str>) -> MqttTransport {
-        use xcore::settings::Given;
-        let mut given = vec![
-            ("topic".to_string(), Given::Text("probe".to_string())),
-            ("timeout".to_string(), Given::Text("2s".to_string())),
-        ];
+        use xcore::settings::given;
+        let mut settings = vec![given("topic", "probe"), given("timeout", "2s")];
         if let Some(user) = username {
-            given.push(("username".to_string(), Given::Text(user.to_string())));
+            settings.push(given("username", user));
         }
-        MqttTransport::open(address, side, &given).expect("built")
+        MqttTransport::open(address, side, &settings).expect("built")
     }
 
     /// The login the client `connecting` makes to a far end at the address
