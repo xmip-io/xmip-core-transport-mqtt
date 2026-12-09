@@ -1,14 +1,13 @@
 //! The client's side of one connection to a broker.
 
-use std::io::Write;
 use std::net::TcpStream;
 use std::time::Duration;
 
-use transport::error::{Result, classify, protocol_error};
+use transport::error::{Result, protocol_error};
 use transport::pool::{Pooled, alive};
 use transport::{Login, socket};
 
-use crate::packet::{Packet, Publish, encode, read};
+use crate::packet::{Packet, Publish, read, write};
 
 /// What a Location presents when it connects: its client identifier, and
 /// the login where the broker asks for one, its password the Location's
@@ -23,6 +22,7 @@ pub struct Presented {
 /// One connected client: publishes, subscribes, takes what the broker sends.
 /// Kept between publishes while the broker keeps it open: CONNECT says no
 /// keep-alive, so an idle client is never timed out.
+#[derive(Debug)]
 pub struct Client {
     stream: TcpStream,
     next_id: u16,
@@ -62,15 +62,18 @@ impl Client {
         let stream = socket::connect_tcp(broker, timeout)?;
         let mut client = Self { stream, next_id: 0 };
         let login = presented.login.as_ref();
-        client.write(&Packet::Connect {
-            client_id: presented.client_id.clone(),
-            clean_session,
-            username: login.map(|login| login.user.clone()),
-            password: login
-                .filter(|login| !login.password.is_empty())
-                .map(|login| login.password.as_bytes().to_vec()),
-            keep_alive: 0,
-        })?;
+        write(
+            &mut client.stream,
+            &Packet::Connect {
+                client_id: presented.client_id.clone(),
+                clean_session,
+                username: login.map(|login| login.user.clone()),
+                password: login
+                    .filter(|login| !login.password.is_empty())
+                    .map(|login| login.password.as_bytes().to_vec()),
+                keep_alive: 0,
+            },
+        )?;
         match read(&mut client.stream)? {
             Some(Packet::ConnAck { code: 0, .. }) => Ok(client),
             Some(Packet::ConnAck { code, .. }) => Err(protocol_error(format!(
@@ -86,13 +89,16 @@ impl Client {
     /// Where the broker went away, or acknowledged another packet.
     pub fn publish(&mut self, topic: &str, payload: &[u8], qos: u8) -> Result<()> {
         let id = (qos > 0).then(|| self.take_id());
-        self.write(&Packet::Publish(Publish {
-            topic: topic.to_string(),
-            qos,
-            retain: false,
-            id,
-            payload: payload.to_vec(),
-        }))?;
+        write(
+            &mut self.stream,
+            &Packet::Publish(Publish {
+                topic: topic.to_string(),
+                qos,
+                retain: false,
+                id,
+                payload: payload.to_vec(),
+            }),
+        )?;
         if let Some(id) = id {
             match self.read_while_serving()? {
                 Some(Packet::PubAck(acked)) if acked == id => {}
@@ -111,10 +117,13 @@ impl Client {
     /// Where the broker refused the subscription or went away.
     pub fn subscribe(&mut self, filter: &str, qos: u8) -> Result<()> {
         let id = self.take_id();
-        self.write(&Packet::Subscribe {
-            id,
-            filters: vec![(filter.to_string(), qos)],
-        })?;
+        write(
+            &mut self.stream,
+            &Packet::Subscribe {
+                id,
+                filters: vec![(filter.to_string(), qos)],
+            },
+        )?;
         match self.read_while_serving()? {
             Some(Packet::SubAck { id: acked, codes }) if acked == id => {
                 if codes.first().is_some_and(|c| *c == 0x80) {
@@ -145,27 +154,36 @@ impl Client {
     /// # Errors
     /// Where the broker went away.
     pub fn puback(&mut self, id: u16) -> Result<()> {
-        self.write(&Packet::PubAck(id))
+        write(&mut self.stream, &Packet::PubAck(id))
     }
 
     /// Close the connection without DISCONNECT, so the broker keeps what
     /// this client had not acknowledged for when it reconnects; the client
     /// is no longer [`Pooled::usable`].
     pub fn let_go(&mut self) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "a connection the broker already closed is let go all the same"
+        )]
         let _ = self.stream.shutdown(std::net::Shutdown::Both);
     }
 
     /// Say goodbye and close. A broker that already closed — after the last
     /// PUBACK, say — is not a failure: everything acknowledged was delivered.
     pub fn disconnect(mut self) {
-        let _ = self.write(&Packet::Disconnect);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "a broker that already closed has everything acknowledged; the goodbye \
+                      it missed loses nothing"
+        )]
+        let _ = write(&mut self.stream, &Packet::Disconnect);
     }
 
     /// Read the next packet that is not a ping, answering the pings.
     fn read_while_serving(&mut self) -> Result<Option<Packet>> {
         loop {
             match read(&mut self.stream)? {
-                Some(Packet::PingReq) => self.write(&Packet::PingResp)?,
+                Some(Packet::PingReq) => write(&mut self.stream, &Packet::PingResp)?,
                 Some(Packet::PingResp) => {}
                 Some(Packet::Disconnect) | None => return Ok(None),
                 other => return Ok(other),
@@ -176,15 +194,6 @@ impl Client {
     fn take_id(&mut self) -> u16 {
         self.next_id = self.next_id.wrapping_add(1).max(1);
         self.next_id
-    }
-
-    fn write(&mut self, packet: &Packet) -> Result<()> {
-        self.stream
-            .write_all(&encode(packet)?)
-            .map_err(|e| classify("writing a packet", &e))?;
-        self.stream
-            .flush()
-            .map_err(|e| classify("flushing a packet", &e))
     }
 }
 

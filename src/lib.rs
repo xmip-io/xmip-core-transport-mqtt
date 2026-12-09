@@ -74,7 +74,7 @@ use transport::{ArrivalIdentity, Configured, destination, pool::delivered, socke
 use xcore::settings::{Read, Settings};
 
 #[cfg(feature = "default")]
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct MqttTransport {
     broker: String,
     topic: String,
@@ -645,7 +645,10 @@ mod tests {
                 let (mut stream, _) = listener.accept().expect("accept");
                 packet::read(&mut stream).expect("read").expect("CONNECT")
             });
-            // The far end closes without CONNACK: only the CONNECT is read.
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "the far end closes without CONNACK: only the CONNECT it read is checked"
+            )]
             let _ = Client::connect_keeping_session(&address, &presented, Some(secs(1)));
             let Packet::Connect { clean_session, .. } = connected.join().expect("thread") else {
                 panic!("not a CONNECT");
@@ -660,19 +663,17 @@ mod tests {
         let address = listener.local_addr().expect("address").to_string();
         std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("accept");
-            let _ = packet::read(&mut stream);
-            let refusal = packet::encode(&Packet::ConnAck {
+            packet::read(&mut stream).expect("a CONNECT");
+            let refusal = Packet::ConnAck {
                 session_present: false,
                 code: 5,
-            })
-            .expect("encode");
-            std::io::Write::write_all(&mut stream, &refusal).expect("write");
+            };
+            packet::write(&mut stream, &refusal).expect("write");
         });
         let error = MqttTransport::new(address, "t")
             .timing_out_after(secs(2))
             .connect()
-            .err()
-            .expect("refused");
+            .expect_err("refused");
         assert!(!error.retryable);
         assert!(error.message.contains("code 5"));
         assert!(MqttTransport::new("127.0.0.1:0", "t").claims().is_none());
@@ -777,10 +778,10 @@ mod tests {
         kept.set("partner-x.mqtt", xcore::SecretKind::Password, &drawn);
         let subscribed = Some(Event::Subscribed(vec!["probe".to_string()]));
         let receiving = presents(|address| {
-            let near = located(address, Applies::Receive, Some("party"))
+            located(address, Applies::Receive, Some("party"))
                 .presenting(kept.presenting("partner-x.mqtt"))
-                .expect("kept");
-            let _ = near.receive();
+                .expect("kept")
+                .receive()
         });
         assert_eq!(
             receiving,
@@ -794,22 +795,18 @@ mod tests {
         );
         assert!(!format!("{party:?}").contains(&drawn), "never its secret");
         let by_party = presents(|address| {
-            let near = located(address, Applies::Receive, None)
+            located(address, Applies::Receive, None)
                 .presenting(party.clone())
-                .expect("the Party names its user");
-            let _ = near.receive();
+                .expect("the Party names its user")
+                .receive()
         });
         assert_eq!(
             by_party.0,
             Some(Login::new("party-x-device", drawn.clone()))
         );
-        let alone = presents(|address| {
-            let _ = located(address, Applies::Send, Some("party")).connect();
-        });
+        let alone = presents(|address| located(address, Applies::Send, Some("party")).connect());
         assert_eq!(alone.0, Some(Login::new("party", "")));
-        let nobody = presents(|address| {
-            let _ = located(address, Applies::Receive, None).receive();
-        });
+        let nobody = presents(|address| located(address, Applies::Receive, None).receive());
         assert_eq!(nobody, (None, subscribed));
     }
 
@@ -823,15 +820,14 @@ mod tests {
             let (listener, address) = far_end.bind().expect("binding");
             let connecting = std::thread::spawn(move || {
                 let mut stream = std::net::TcpStream::connect(address).expect("connect");
-                let connect = packet::encode(&Packet::Connect {
+                let connect = Packet::Connect {
                     client_id: "device".to_string(),
                     clean_session: true,
                     username,
                     password,
                     keep_alive: 0,
-                })
-                .expect("encode");
-                std::io::Write::write_all(&mut stream, &connect).expect("write");
+                };
+                packet::write(&mut stream, &connect).expect("write");
                 stream
             });
             let Err(refused) = far_end.accept_one(&listener) else {
@@ -848,8 +844,7 @@ mod tests {
         let kept = std::sync::Arc::new(transport::secured::Kept::default());
         let refused = located("broker:1883", Applies::Send, None)
             .presenting(kept.presenting("partner-x.mqtt"))
-            .err()
-            .expect("no user name");
+            .expect_err("no user name");
         assert!(!refused.retryable, "{refused}");
         assert!(
             refused.message.contains("'partner-x.mqtt'")
@@ -874,8 +869,10 @@ mod tests {
 
     /// The login the client `connecting` makes to a far end at the address
     /// it is given presents, as the far end's session keeps it, and what
-    /// the client did next; the session is closed after that.
-    fn presents(connecting: impl FnOnce(&str)) -> (Option<Login>, Option<Event>) {
+    /// the client did next; the session is closed after that. What
+    /// `connecting` returns is not looked at: the far end's record is the
+    /// answer.
+    fn presents<T>(connecting: impl FnOnce(&str) -> T) -> (Option<Login>, Option<Event>) {
         let far_end = MqttTransport::new("127.0.0.1:0", "probe").timing_out_after(secs(5));
         let (listener, address) = far_end.bind().expect("binding");
         let serving = std::thread::spawn(move || {
@@ -883,7 +880,7 @@ mod tests {
             let login = session.login().cloned();
             (login, session.next_event().ok().flatten())
         });
-        connecting(&address);
+        drop(connecting(&address));
         serving.join().expect("thread")
     }
 

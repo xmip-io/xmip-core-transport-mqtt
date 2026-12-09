@@ -8,7 +8,7 @@
 //! handshake. A Location publishes at `QoS` 0 or 1 and subscribes at the same;
 //! exactly-once is a Journey's business, not a packet's (ADR-0013 4c).
 
-use std::io::Read;
+use std::io::{Read, Write};
 
 use codec::cursor::Cursor;
 use codec::writer::ByteWriter;
@@ -136,6 +136,20 @@ pub fn encode(packet: &Packet) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Write `packet` to `writer` and flush it: the one way a client and a
+/// session put a packet on the wire.
+///
+/// # Errors
+/// As [`encode`], or where the peer went away.
+pub fn write(writer: &mut impl Write, packet: &Packet) -> Result<()> {
+    writer
+        .write_all(&encode(packet)?)
+        .map_err(|e| classify("writing a packet", &e))?;
+    writer
+        .flush()
+        .map_err(|e| classify("flushing a packet", &e))
+}
+
 /// Read one packet, or `None` when the peer closed between packets.
 ///
 /// # Errors
@@ -168,10 +182,8 @@ pub fn read(reader: &mut impl Read) -> Result<Option<Packet>> {
     // The protocol allows 256 MiB; what the peer says is held to what Xmip
     // reads in one body before a byte of it is allocated.
     ceiling::within(remaining, MAX_BODY, "Xmip reads in one body")?;
-    let mut body = vec![0u8; remaining];
-    reader
-        .read_exact(&mut body)
-        .map_err(|e| classify("reading the packet body", &e))?;
+    // Held as it arrives, never to the length claimed before it.
+    let body = net::read::exact(reader, remaining, "the packet body")?;
     decode(head[0], &body).map(Some)
 }
 
