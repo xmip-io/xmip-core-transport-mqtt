@@ -6,6 +6,7 @@
 //! one client. A Location that needs fan-out talks to a broker through
 //! [`crate::Client`].
 
+use std::borrow::Cow;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::Duration;
 
@@ -123,7 +124,8 @@ impl Session {
                     }
                     let origin =
                         format!("mqtt://{}/{}?qos={}", self.peer, publish.topic, publish.qos);
-                    return Ok(Some(Event::Published(Taken::new(origin, publish.payload))));
+                    let payload = publish.payload.into_owned();
+                    return Ok(Some(Event::Published(Taken::new(origin, payload))));
                 }
                 Some(Packet::Subscribe { id, filters }) => {
                     let codes = filters.iter().map(|(_, qos)| (*qos).min(1)).collect();
@@ -163,11 +165,11 @@ impl Session {
         write(
             &mut self.stream,
             &Packet::Publish(Publish {
-                topic: topic.to_string(),
+                topic: Cow::Borrowed(topic),
                 qos: u8::from(id.is_some()),
                 retain: false,
                 id,
-                payload: payload.to_vec(),
+                payload: Cow::Borrowed(payload),
             }),
         )
     }
@@ -181,6 +183,10 @@ fn carried(username: Option<String>, password: Option<Vec<u8>>) -> Result<Option
     let Some(user) = username else {
         return Ok(None);
     };
+    #[expect(
+        clippy::map_err_ignore,
+        reason = "the error holds the password's bytes; the refusal names the failure without them"
+    )]
     let password = String::from_utf8(password.unwrap_or_default())
         .map_err(|_| protocol_error("a CONNECT whose password is not UTF-8 text"))?;
     Ok(Some(Login::new(user, password)))

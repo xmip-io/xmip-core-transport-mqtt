@@ -1,6 +1,7 @@
 //! The client's side of one connection to a broker.
 
-use std::net::TcpStream;
+use std::borrow::Cow;
+use std::net::{Shutdown, TcpStream};
 use std::time::Duration;
 
 use transport::error::{Result, protocol_error};
@@ -92,11 +93,11 @@ impl Client {
         write(
             &mut self.stream,
             &Packet::Publish(Publish {
-                topic: topic.to_string(),
+                topic: Cow::Borrowed(topic),
                 qos,
                 retain: false,
                 id,
-                payload: payload.to_vec(),
+                payload: Cow::Borrowed(payload),
             }),
         )?;
         if let Some(id) = id {
@@ -141,7 +142,7 @@ impl Client {
     ///
     /// # Errors
     /// Where the connection broke, or nothing arrived before the timeout.
-    pub fn next_publish(&mut self) -> Result<Option<Publish>> {
+    pub fn next_publish(&mut self) -> Result<Option<Publish<'static>>> {
         match self.read_while_serving()? {
             Some(Packet::Publish(publish)) => Ok(Some(publish)),
             _ => Ok(None),
@@ -160,27 +161,16 @@ impl Client {
     /// Close the connection without DISCONNECT, so the broker keeps what
     /// this client had not acknowledged for when it reconnects; the client
     /// is no longer [`Pooled::usable`].
-    pub fn let_go(&mut self) {
+    pub fn let_go(&self) {
         #[expect(
             clippy::let_underscore_must_use,
             reason = "a connection the broker already closed is let go all the same"
         )]
-        let _ = self.stream.shutdown(std::net::Shutdown::Both);
-    }
-
-    /// Say goodbye and close. A broker that already closed — after the last
-    /// PUBACK, say — is not a failure: everything acknowledged was delivered.
-    pub fn disconnect(mut self) {
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "a broker that already closed has everything acknowledged; the goodbye \
-                      it missed loses nothing"
-        )]
-        let _ = write(&mut self.stream, &Packet::Disconnect);
+        let _ = self.stream.shutdown(Shutdown::Both);
     }
 
     /// Read the next packet that is not a ping, answering the pings.
-    fn read_while_serving(&mut self) -> Result<Option<Packet>> {
+    fn read_while_serving(&mut self) -> Result<Option<Packet<'static>>> {
         loop {
             match read(&mut self.stream)? {
                 Some(Packet::PingReq) => write(&mut self.stream, &Packet::PingResp)?,

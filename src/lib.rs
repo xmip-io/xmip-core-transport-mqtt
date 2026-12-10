@@ -1,4 +1,8 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)
+)]
 
 //! Streams that arrive as MQTT application messages. One PUBLISH is one
 //! Stream, the topic kept beside it.
@@ -274,7 +278,7 @@ impl Transport for MqttTransport {
                          keeps nothing to send again",
                     ),
                 };
-                Arrived::whole(origin, publish.payload, acknowledgement).detected()
+                Arrived::whole(origin, publish.payload.into_owned(), acknowledgement).detected()
             })
             .collect())
     }
@@ -686,8 +690,8 @@ mod tests {
         assert_eq!(arrived.bytes, b"published");
         assert!(arrived.origin_uri.starts_with("mqtt://127.0.0.1:"));
         assert!(arrived.origin_uri.ends_with("/probe?qos=1"));
-        assert!(loopback.ceiling().is_none());
-        assert!(loopback.refuses(b"anything").is_none());
+        assert_matches!(loopback.ceiling(), None);
+        assert_matches!(loopback.refuses(b"anything"), None);
     }
 
     #[test]
@@ -707,11 +711,11 @@ mod tests {
         let far_end = MqttTransport::new("127.0.0.1:0", "probe").timing_out_after(secs(5));
         let (listener, address) = far_end.bind().expect("binding");
         let near = located(&address, Applies::Send, Some("party"))
-            .presenting(kept.presenting("partner-x.mqtt"))
+            .presenting(kept.presenting("example.mqtt"))
             .expect("kept");
         let refused = near.send("sensor/1", b"none").expect_err("not set");
         assert!(
-            refused.message.contains("'partner-x.mqtt' is not set"),
+            refused.message.contains("'example.mqtt' is not set"),
             "{refused}"
         );
         assert!(
@@ -727,7 +731,7 @@ mod tests {
         listener.set_nonblocking(false).expect("blocking");
 
         let first = Kept::drawn();
-        kept.set("partner-x.mqtt", SecretKind::Password, &first);
+        kept.set("example.mqtt", SecretKind::Password, &first);
         // Each session closed after the publishes it takes.
         let far_end = std::thread::spawn(move || {
             [2, 1].map(|publishes| {
@@ -742,7 +746,7 @@ mod tests {
         near.send("sensor/1", b"one").expect("set now");
         // A kept connection does not read it again for each Message.
         let key = "-----BEGIN OPENSSH PRIVATE KEY-----";
-        kept.set("partner-x.mqtt", SecretKind::Key, key);
+        kept.set("example.mqtt", SecretKind::Key, key);
         near.send("sensor/1", b"two")
             .expect("on the kept connection");
         // The far end closed it: the next connection reads it again.
@@ -755,7 +759,7 @@ mod tests {
         );
         let second = Kept::drawn();
         assert_ne!(first, second);
-        kept.set("partner-x.mqtt", SecretKind::Password, &second);
+        kept.set("example.mqtt", SecretKind::Password, &second);
         near.send("sensor/1", b"four").expect("replaced");
         assert_eq!(
             far_end.join().expect("thread"),
@@ -775,11 +779,11 @@ mod tests {
         use transport::secured::Kept;
         let kept = std::sync::Arc::new(Kept::default());
         let drawn = Kept::drawn();
-        kept.set("partner-x.mqtt", xcore::SecretKind::Password, &drawn);
+        kept.set("example.mqtt", xcore::SecretKind::Password, &drawn);
         let subscribed = Some(Event::Subscribed(vec!["probe".to_string()]));
         let receiving = presents(|address| {
             located(address, Applies::Receive, Some("party"))
-                .presenting(kept.presenting("partner-x.mqtt"))
+                .presenting(kept.presenting("example.mqtt"))
                 .expect("kept")
                 .receive()
         });
@@ -791,7 +795,7 @@ mod tests {
         // names none, and its secret is never said of it.
         let party = kept.party(
             "party-x",
-            &[(transport::Frame::Login, "party-x-device", "partner-x.mqtt")],
+            &[(transport::Frame::Login, "party-x-device", "example.mqtt")],
         );
         assert!(!format!("{party:?}").contains(&drawn), "never its secret");
         let by_party = presents(|address| {
@@ -800,10 +804,7 @@ mod tests {
                 .expect("the Party names its user")
                 .receive()
         });
-        assert_eq!(
-            by_party.0,
-            Some(Login::new("party-x-device", drawn.clone()))
-        );
+        assert_eq!(by_party.0, Some(Login::new("party-x-device", drawn)));
         let alone = presents(|address| located(address, Applies::Send, Some("party")).connect());
         assert_eq!(alone.0, Some(Login::new("party", "")));
         let nobody = presents(|address| located(address, Applies::Receive, None).receive());
@@ -843,12 +844,11 @@ mod tests {
     fn a_secret_named_without_a_user_name_is_refused() {
         let kept = std::sync::Arc::new(transport::secured::Kept::default());
         let refused = located("broker:1883", Applies::Send, None)
-            .presenting(kept.presenting("partner-x.mqtt"))
+            .presenting(kept.presenting("example.mqtt"))
             .expect_err("no user name");
         assert!(!refused.retryable, "{refused}");
         assert!(
-            refused.message.contains("'partner-x.mqtt'")
-                && refused.message.contains("\"username\""),
+            refused.message.contains("'example.mqtt'") && refused.message.contains("\"username\""),
             "{refused}"
         );
     }

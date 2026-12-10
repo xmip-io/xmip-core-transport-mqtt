@@ -8,30 +8,33 @@
 //! handshake. A Location publishes at `QoS` 0 or 1 and subscribes at the same;
 //! exactly-once is a Journey's business, not a packet's (ADR-0013 4c).
 
+use std::borrow::Cow;
 use std::io::{Read, Write};
 
 use codec::cursor::Cursor;
 use codec::writer::ByteWriter;
 use net::{MAX_BODY, ceiling};
-use transport::error::{Result, classify, protocol_error};
+use transport::error::{Result, classify, fitting, protocol_error};
 
 /// The most a remaining length may say: four bytes of seven bits.
 const MAX_REMAINING: usize = 268_435_455;
 
-/// One application message, as PUBLISH carries it.
+/// One application message, as PUBLISH carries it: borrowed where it is
+/// written, so a Message is never copied to be sent, and owned where it
+/// was read.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Publish {
-    pub topic: String,
+pub struct Publish<'a> {
+    pub topic: Cow<'a, str>,
     pub qos: u8,
     pub retain: bool,
     /// Present at `QoS` 1 and above.
     pub id: Option<u16>,
-    pub payload: Vec<u8>,
+    pub payload: Cow<'a, [u8]>,
 }
 
 /// The control packets this transport speaks.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Packet {
+pub enum Packet<'a> {
     Connect {
         client_id: String,
         /// Whether the broker discards the session when the connection
@@ -46,7 +49,7 @@ pub enum Packet {
         session_present: bool,
         code: u8,
     },
-    Publish(Publish),
+    Publish(Publish<'a>),
     PubAck(u16),
     Subscribe {
         id: u16,
@@ -65,7 +68,7 @@ pub enum Packet {
 ///
 /// # Errors
 /// A body over [`MAX_REMAINING`], or a string over 65535 bytes.
-pub fn encode(packet: &Packet) -> Result<Vec<u8>> {
+pub fn encode(packet: &Packet<'_>) -> Result<Vec<u8>> {
     let mut body = Vec::new();
     let head = match packet {
         Packet::Connect {
@@ -100,6 +103,15 @@ pub fn encode(packet: &Packet) -> Result<Vec<u8>> {
             0x20
         }
         Packet::Publish(publish) => {
+            // The topic and the id beside the payload, known before a byte
+            // is written; a size past usize is refused below as over MQTT.
+            body.reserve(
+                publish
+                    .payload
+                    .len()
+                    .saturating_add(publish.topic.len())
+                    .saturating_add(4),
+            );
             body.string(&publish.topic)?;
             if publish.qos > 0 {
                 body.u16_be(publish.id.unwrap_or(1));
@@ -130,9 +142,9 @@ pub fn encode(packet: &Packet) -> Result<Vec<u8>> {
         return Err(protocol_error("a packet over what MQTT can frame"));
     }
     // The remaining length is a varint of at most four bytes, which
-    // MAX_REMAINING holds it to.
-    let mut out = vec![head];
-    out.varint(body.len() as u64).bytes(&body);
+    // MAX_REMAINING holds it to, so the head is five bytes at most.
+    let mut out = Vec::with_capacity(body.len().saturating_add(5));
+    out.byte(head).varint(body.len() as u64).bytes(&body);
     Ok(out)
 }
 
@@ -141,7 +153,7 @@ pub fn encode(packet: &Packet) -> Result<Vec<u8>> {
 ///
 /// # Errors
 /// As [`encode`], or where the peer went away.
-pub fn write(writer: &mut impl Write, packet: &Packet) -> Result<()> {
+pub fn write(writer: &mut impl Write, packet: &Packet<'_>) -> Result<()> {
     writer
         .write_all(&encode(packet)?)
         .map_err(|e| classify("writing a packet", &e))?;
@@ -155,7 +167,7 @@ pub fn write(writer: &mut impl Write, packet: &Packet) -> Result<()> {
 /// # Errors
 /// A connection that closes mid-packet, a malformed length, or a packet type
 /// this transport does not speak.
-pub fn read(reader: &mut impl Read) -> Result<Option<Packet>> {
+pub fn read(reader: &mut impl Read) -> Result<Option<Packet<'static>>> {
     let mut head = [0u8; 1];
     let first = reader
         .read(&mut head)
@@ -163,31 +175,35 @@ pub fn read(reader: &mut impl Read) -> Result<Option<Packet>> {
     if first == 0 {
         return Ok(None);
     }
-    let mut remaining = 0usize;
-    let mut shift = 0u32;
-    loop {
-        let mut byte = [0u8; 1];
-        reader
-            .read_exact(&mut byte)
-            .map_err(|e| classify("reading the remaining length", &e))?;
-        remaining += usize::from(byte[0] & 0x7f) << shift;
-        if byte[0] & 0x80 == 0 {
-            break;
-        }
-        shift += 7;
-        if shift > 21 {
-            return Err(protocol_error("a remaining length over four bytes"));
-        }
-    }
+    let remaining = remaining_length(reader)?;
     // The protocol allows 256 MiB; what the peer says is held to what Xmip
     // reads in one body before a byte of it is allocated.
     ceiling::within(remaining, MAX_BODY, "Xmip reads in one body")?;
     // Held as it arrives, never to the length claimed before it.
     let body = net::read::exact(reader, remaining, "the packet body")?;
-    decode(head[0], &body).map(Some)
+    let [kind] = head;
+    decode(kind, &body).map(Some)
 }
 
-fn decode(head: u8, body: &[u8]) -> Result<Packet> {
+/// The remaining length: seven bits a byte, low first, in four bytes at
+/// most.
+fn remaining_length(reader: &mut impl Read) -> Result<usize> {
+    let mut remaining = 0usize;
+    for shift in [0, 7, 14, 21] {
+        let mut byte = [0u8; 1];
+        reader
+            .read_exact(&mut byte)
+            .map_err(|e| classify("reading the remaining length", &e))?;
+        let [value] = byte;
+        remaining |= usize::from(value & 0x7f) << shift;
+        if value & 0x80 == 0 {
+            return Ok(remaining);
+        }
+    }
+    Err(protocol_error("a remaining length over four bytes"))
+}
+
+fn decode(head: u8, body: &[u8]) -> Result<Packet<'static>> {
     let mut cursor = Cursor::new(body);
     match head >> 4 {
         1 => {
@@ -239,11 +255,11 @@ fn decode(head: u8, body: &[u8]) -> Result<Packet> {
                 None
             };
             Ok(Packet::Publish(Publish {
-                topic,
+                topic: Cow::Owned(topic),
                 qos,
                 retain: head & 1 == 1,
                 id,
-                payload: cursor.take_rest().to_vec(),
+                payload: Cow::Owned(cursor.take_rest().to_vec()),
             }))
         }
         4 => Ok(Packet::PubAck(cursor.u16_be()?)),
@@ -292,8 +308,9 @@ impl<'a> Mqtt<'a> for Cursor<'a> {
     }
 
     fn string(&mut self) -> Result<String> {
-        String::from_utf8(self.binary()?.to_vec())
-            .map_err(|_| protocol_error("a string that is not UTF-8"))
+        str::from_utf8(self.binary()?)
+            .map(str::to_owned)
+            .map_err(|e| protocol_error(format!("a string that is not UTF-8: {e}")))
     }
 }
 
@@ -314,8 +331,7 @@ pub trait MqttWrite {
 
 impl MqttWrite for Vec<u8> {
     fn binary(&mut self, data: &[u8]) -> Result<&mut Self> {
-        let length =
-            u16::try_from(data.len()).map_err(|_| protocol_error("a string over 65535 bytes"))?;
+        let length: u16 = fitting(data.len(), "a string over 65535 bytes")?;
         Ok(self.u16_be(length).bytes(data))
     }
 
@@ -326,9 +342,11 @@ impl MqttWrite for Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
-    fn round_trip(packet: &Packet) {
+    fn round_trip(packet: &Packet<'_>) {
         let bytes = encode(packet).expect("encode");
         let back = read(&mut bytes.as_slice()).expect("read").expect("one");
         assert_eq!(&back, packet);
@@ -359,14 +377,14 @@ mod tests {
             qos: 1,
             retain: true,
             id: Some(7),
-            payload: vec![1, 2, 3],
+            payload: vec![1, 2, 3].into(),
         }));
         round_trip(&Packet::Publish(Publish {
             topic: "a".into(),
             qos: 0,
             retain: false,
             id: None,
-            payload: Vec::new(),
+            payload: Cow::Borrowed(&[]),
         }));
         round_trip(&Packet::PubAck(9));
         round_trip(&Packet::Subscribe {
@@ -389,7 +407,7 @@ mod tests {
             qos: 0,
             retain: false,
             id: None,
-            payload: vec![0x2a; 70_000],
+            payload: vec![0x2a; 70_000].into(),
         });
         let bytes = encode(&publish).expect("encode");
         assert_eq!(bytes[1] & 0x80, 0x80, "continues");
@@ -399,18 +417,20 @@ mod tests {
 
     #[test]
     fn malformed_packets_are_refused() {
-        assert!(read(&mut &[][..]).expect("closed").is_none());
-        assert!(read(&mut &[0x30, 0x05, 0x00][..]).is_err(), "mid-packet");
-        assert!(
-            read(&mut &[0x30, 0x80, 0x80, 0x80, 0x80, 0x01][..]).is_err(),
+        assert_matches!(read(&mut &[][..]), Ok(None));
+        assert_matches!(read(&mut &[0x30, 0x05, 0x00][..]), Err(_), "mid-packet");
+        assert_matches!(
+            read(&mut &[0x30, 0x80, 0x80, 0x80, 0x80, 0x01][..]),
+            Err(_),
             "five length bytes"
         );
-        assert!(read(&mut &[0x50, 0x00][..]).is_err(), "PUBREC");
+        assert_matches!(read(&mut &[0x50, 0x00][..]), Err(_), "PUBREC");
         let error = read(&mut &[0x30, 0x02, 0x00, 0x05][..]).expect_err("past");
         assert!(error.message.contains("runs past"), "{}", error.message);
         assert!(!error.retryable);
-        assert!(
-            read(&mut &[0x10, 0x08, 0x00, 0x04, b'M', b'Q', b'T', b'T', 3, 0][..]).is_err(),
+        assert_matches!(
+            read(&mut &[0x10, 0x08, 0x00, 0x04, b'M', b'Q', b'T', b'T', 3, 0][..]),
+            Err(_),
             "3.1"
         );
     }
