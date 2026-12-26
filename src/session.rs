@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use transport::error::{Result, protocol_error};
 use transport::socket;
-use transport::{Login, Taken};
+use transport::{Login, Taken, Zeroizing};
 
 use crate::packet::{Packet, Publish, read, write};
 
@@ -179,15 +179,17 @@ impl Session {
 /// text to Xmip, as the secret it is held to is; one that is not UTF-8
 /// is refused rather than changed. A password without a user name never
 /// gets here: [`read`] refuses that CONNECT.
-fn carried(username: Option<String>, password: Option<Vec<u8>>) -> Result<Option<Login>> {
+fn carried(
+    username: Option<String>,
+    password: Option<Zeroizing<Vec<u8>>>,
+) -> Result<Option<Login>> {
     let Some(user) = username else {
         return Ok(None);
     };
-    #[expect(
-        clippy::map_err_ignore,
-        reason = "the error holds the password's bytes; the refusal names the failure without them"
-    )]
-    let password = String::from_utf8(password.unwrap_or_default())
-        .map_err(|_| protocol_error("a CONNECT whose password is not UTF-8 text"))?;
+    let password = password.unwrap_or_default();
+    // Read where it lies, so no copy of it is left outside the login.
+    let Ok(password) = std::str::from_utf8(&password) else {
+        return Err(protocol_error("a CONNECT whose password is not UTF-8 text"));
+    };
     Ok(Some(Login::new(user, password)))
 }

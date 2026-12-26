@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use transport::error::{Result, protocol_error};
 use transport::pool::{Pooled, alive};
-use transport::{Login, socket};
+use transport::{Login, Zeroizing, socket};
 
 use crate::packet::{Packet, Publish, read, write};
 
@@ -71,7 +71,7 @@ impl Client {
                 username: login.map(|login| login.user.clone()),
                 password: login
                     .filter(|login| !login.password.is_empty())
-                    .map(|login| login.password.as_bytes().to_vec()),
+                    .map(|login| Zeroizing::new(login.password.as_bytes().to_vec())),
                 keep_alive: 0,
             },
         )?;

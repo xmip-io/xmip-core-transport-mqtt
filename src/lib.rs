@@ -808,8 +808,11 @@ mod tests {
     #[test]
     fn a_session_refuses_a_password_it_cannot_keep() {
         for (username, password) in [
-            (None, Some(b"alone".to_vec())),
-            (Some("party".to_string()), Some(vec![0xff, 0xfe])),
+            (None, Some(transport::Zeroizing::new(b"alone".to_vec()))),
+            (
+                Some("party".to_string()),
+                Some(transport::Zeroizing::new(vec![0xff, 0xfe])),
+            ),
         ] {
             let far_end = MqttTransport::new("127.0.0.1:0", "probe").timing_out_after(secs(2));
             let (listener, address) = far_end.bind().expect("binding");

@@ -14,6 +14,7 @@ use std::io::{Read, Write};
 use codec::cursor::Cursor;
 use codec::writer::ByteWriter;
 use net::{MAX_BODY, ceiling};
+use transport::Zeroizing;
 use transport::error::{Result, classify, fitting, protocol_error};
 
 /// The most a remaining length may say: four bytes of seven bits.
@@ -42,7 +43,7 @@ pub enum Packet<'a> {
         /// are sent again from when the client reconnects.
         clean_session: bool,
         username: Option<String>,
-        password: Option<Vec<u8>>,
+        password: Option<Zeroizing<Vec<u8>>>,
         keep_alive: u16,
     },
     ConnAck {
@@ -230,7 +231,7 @@ fn decode(head: u8, body: &[u8]) -> Result<Packet<'static>> {
                 None
             };
             let password = if flags & 0x40 != 0 {
-                Some(cursor.binary()?.to_vec())
+                Some(Zeroizing::new(cursor.binary()?.to_vec()))
             } else {
                 None
             };
@@ -358,7 +359,7 @@ mod tests {
             client_id: "xmip".into(),
             clean_session: false,
             username: Some("u".into()),
-            password: Some(b"p".to_vec()),
+            password: Some(Zeroizing::new(b"p".to_vec())),
             keep_alive: 30,
         });
         round_trip(&Packet::Connect {
