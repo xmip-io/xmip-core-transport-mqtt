@@ -24,13 +24,14 @@
 //! broker keeps nothing to send again.
 //!
 //! A Receive Location's subscription and a Send Location's publisher never
-//! present the same client identifier: each is derived from the Location's
-//! configuration ([`client_id`]), or is the `client_id` it sets.
+//! present the same client identifier, nor do two nodes, two Locations or two
+//! connections:
+//! each is derived ([`client_id`]), or is the `client_id` the Location sets.
 //!
 //! What is here is MQTT 3.1.1 at `QoS` 0 and 1. `QoS` 2 is a Journey's
 //! exactly-once wearing a packet's clothes (ADR-0013 4c) and is not spoken.
-//! No TLS is spoken yet: this crate links no `xmip-core-library-tls`, the
-//! one TLS it would take (ADR-0033; open problem 278).
+//! The connection is in Xmip's TLS where the Location asks
+//! (`transport::connected`; ADR-0033).
 //!
 //! The origin URI carries what the packet knew:
 //! `mqtt://broker/topic?qos=1`.
@@ -42,15 +43,23 @@
 pub mod client;
 #[cfg(feature = "default")]
 pub mod client_id;
+#[cfg(feature = "default")]
+mod configured;
 #[cfg(feature = "declaration")]
 pub mod declaration;
+#[cfg(feature = "default")]
+mod loopback;
 #[cfg(feature = "default")]
 pub mod packet;
 #[cfg(feature = "default")]
 pub mod session;
 
 #[cfg(feature = "default")]
+use std::borrow::Cow;
+#[cfg(feature = "default")]
 use std::net::TcpListener;
+#[cfg(feature = "default")]
+use std::sync::{Arc, Mutex};
 #[cfg(feature = "default")]
 use std::time::Duration;
 
@@ -65,17 +74,15 @@ pub use packet::{Packet, Publish};
 #[cfg(feature = "default")]
 pub use session::{Event, Session};
 #[cfg(feature = "default")]
-use transport::error::{Result, protocol_error};
+use transport::connected::ClientSettings;
 #[cfg(feature = "default")]
-use transport::listening::{Accepting, Listening};
+use transport::error::Result;
 #[cfg(feature = "default")]
-use transport::loopback::{FarEnd, LOOPBACK_TIMEOUT, Loopback};
+use transport::{Acknowledgement, Arrived, Directions, Login, Pool, Transport, Verdict};
 #[cfg(feature = "default")]
-use transport::{Acknowledgement, Arrived, Directions, Login, Pool, Taken, Transport, Verdict};
+use transport::{Configured, NodeStart, destination, socket};
 #[cfg(feature = "default")]
-use transport::{ArrivalIdentity, Configured, destination, pool::delivered, socket};
-#[cfg(feature = "default")]
-use xcore::settings::{Read, Settings};
+use xcore::lock::Locked;
 
 #[cfg(feature = "default")]
 #[derive(Clone, Debug)]
@@ -84,14 +91,25 @@ pub struct MqttTransport {
     topic: String,
     qos: u8,
     /// The client identifier the configuration names, where it names one;
-    /// else each side's is derived ([`client_id::derived`]).
+    /// else each connection's is derived ([`client_id`]).
     client_id: Option<String>,
+    /// Held by a send while a `client_id` is set: one connection presents
+    /// it, so sends take turns on it.
+    turn: Arc<Mutex<()>>,
+    /// The start of the node this serves, once the runtime said which.
+    node: Option<NodeStart>,
+    /// The Location this serves, once the runtime said which.
+    location: String,
+    /// Whether the nodes running the Location share one subscription.
+    shared: bool,
     login: Option<Login>,
     /// The identity its Location presents — its own secret or a Party's
     /// `password` identity — whose password the login presents, read at
     /// each connection (ADR-0019, amendments 2026-10-29 and 2026-12-03).
     presenting: Option<transport::Presenting>,
     timeout: Option<Duration>,
+    /// Xmip's TLS to the server, where the Location asks for it.
+    guard: Option<ClientSettings>,
     /// The clients a send publishes on, connected once per broker and kept.
     clients: Pool<Client>,
     /// The client a receive takes from, connected and subscribed on the
@@ -109,9 +127,14 @@ impl MqttTransport {
             topic: topic.into(),
             qos: 1,
             client_id: None,
+            turn: Arc::default(),
+            node: None,
+            location: String::new(),
+            shared: false,
             login: None,
             presenting: None,
             timeout: None,
+            guard: None,
             clients: Pool::new(),
             subscriptions: Pool::new(),
         }
@@ -124,19 +147,31 @@ impl MqttTransport {
         self
     }
 
+    /// What a receive subscribes to: the topic, or the group's shared
+    /// subscription to it.
+    fn filter(&self) -> Cow<'_, str> {
+        if self.shared {
+            Cow::Owned(client_id::shared(&self.location, &self.topic))
+        } else {
+            Cow::Borrowed(&self.topic)
+        }
+    }
+
     /// What a client on `side` presents when connecting: the configured
-    /// client identifier, or the one derived for that side, and the login,
+    /// client identifier, or the one derived for that side ([`client_id`]), and the login,
     /// its password the Location's secret read now.
     ///
     /// # Errors
     /// Where the Location's secret is not set, is no password, or could
     /// not be read.
-    fn presented(&self, side: Side) -> Result<Presented> {
+    fn presented(&self, side: Side, broker: &str) -> Result<Presented> {
         Ok(Presented {
-            client_id: self
-                .client_id
-                .clone()
-                .unwrap_or_else(|| client_id::derived(side, &self.broker, &self.topic)),
+            client_id: self.client_id.clone().unwrap_or_else(|| match side {
+                Side::Receive => {
+                    client_id::receiving(self.node.as_ref(), &self.location, broker, &self.filter())
+                }
+                Side::Send => client_id::sending(self.node.as_ref(), broker),
+            }),
             login: self
                 .login
                 .as_ref()
@@ -144,7 +179,7 @@ impl MqttTransport {
                     transport::presenting::logged_in(
                         login,
                         self.presenting.as_ref(),
-                        &transport::Channel::clear(),
+                        &transport::presenting::channel_to(broker, self.guard.is_some()),
                         "mqtt",
                     )
                 })
@@ -158,7 +193,12 @@ impl MqttTransport {
     /// Where the Location's secret could not be presented, or the broker
     /// refused or could not be reached.
     pub fn connect(&self) -> Result<Client> {
-        Client::connect(&self.broker, &self.presented(Side::Send)?, self.timeout)
+        self.connect_to(&self.broker)
+    }
+
+    fn connect_to(&self, broker: &str) -> Result<Client> {
+        let presented = self.presented(Side::Send, broker)?;
+        Client::secured(broker, &presented, self.timeout, self.guard.as_ref())
     }
 
     /// Bind as the far end clients connect to, and report the address.
@@ -179,50 +219,6 @@ impl MqttTransport {
 }
 
 #[cfg(feature = "default")]
-impl Configured for MqttTransport {
-    const SETTINGS: &'static Settings = declaration::SETTINGS;
-    const SCHEMES: &'static [&'static str] = declaration::SCHEMES;
-
-    /// The topic setting: the address names only the broker.
-    fn own_target(_address: &str) -> &str {
-        destination::OWN
-    }
-
-    fn timeout_kept(&mut self) -> Option<&mut dyn transport::configured::TimeoutKept> {
-        Some(&mut self.timeout)
-    }
-
-    /// The password is not a setting: it is the secret the Location names,
-    /// never its table; the login is built without it.
-    fn configured(address: &str, settings: &Read) -> Result<Self> {
-        let mut transport = Self::new(address, settings.text("topic"));
-        if let Some(qos) = settings.optional_integer("qos") {
-            // The declaration holds it at 0 or 1.
-            transport = transport.at_qos(u8::try_from(qos).unwrap_or(1));
-        }
-        transport.client_id = settings.optional_text("client_id").map(str::to_string);
-        transport.login = settings
-            .optional_text("username")
-            .map(|user| Login::new(user, ""));
-        Ok(transport)
-    }
-
-    /// CONNECT presents a user name and its password.
-    const FRAMES: &'static [transport::Frame] = &[transport::Frame::Login];
-
-    /// The password the identity presents, beside the user name a Party's
-    /// identity names, else the Location's `username`, read at each
-    /// connection. MQTT 3.1.1 sends no password without a user name
-    /// (section 3.1.2.9), so the Location's own secret named without one is
-    /// refused.
-    fn presenting(mut self, presenting: transport::Presenting) -> Result<Self> {
-        self.login = transport::presenting::login_for(self.login.take(), &presenting, "username")?;
-        self.presenting = Some(presenting);
-        Ok(self)
-    }
-}
-
-#[cfg(feature = "default")]
 impl Transport for MqttTransport {
     fn name(&self) -> &'static str {
         "mqtt"
@@ -239,11 +235,13 @@ impl Transport for MqttTransport {
     }
 
     fn waiting(&self) -> transport::Waiting {
-        transport::Waiting::Waits("the broker is drained until quiet for the timeout")
+        transport::Waiting::Waits(
+            "what has come is handed on at once; where nothing has, the first is waited for",
+        )
     }
 
-    /// Take what the broker delivers until it is quiet for the timeout, or
-    /// disconnects, on the subscription the first receive made, on the
+    /// Take what the broker delivered, or the first message that comes where
+    /// it delivered none, on the subscription the first receive made, on the
     /// session its client id keeps, and kept: what the broker delivered
     /// between two receives waits in the socket. Nothing is acknowledged
     /// here: a `QoS` 1 delivery's [`answering`] PUBACKs it after the cycle
@@ -251,18 +249,21 @@ impl Transport for MqttTransport {
     /// failed, for the broker to send it again on the next connection. **A `QoS` 0
     /// delivery is at-most-once**: the protocol does not acknowledge it.
     fn receive_up_to(&self, most: usize) -> Result<Vec<Arrived>> {
-        let publishes = self.subscriptions.exchange(
+        let publishes = self.subscriptions.delivered(
             self.broker.as_str(),
             || {
-                let mut client = Client::connect_keeping_session(
+                let presented = self.presented(Side::Receive, &self.broker)?;
+                let mut client = Client::open(
                     &self.broker,
-                    &self.presented(Side::Receive)?,
-                    self.timeout,
+                    &presented,
+                    (self.timeout, self.guard.as_ref()),
+                    presented.client_id.is_empty(),
                 )?;
-                client.subscribe(&self.topic, self.qos)?;
+                client.subscribe(&self.filter(), self.qos)?;
                 Ok(client)
             },
-            |client| delivered(client, most, Client::next_publish),
+            most,
+            Client::next_publish,
         )?;
         Ok(publishes
             .into_iter()
@@ -283,10 +284,18 @@ impl Transport for MqttTransport {
             .collect())
     }
 
+    fn stop_waiting(&self) {
+        self.subscriptions.stop_waiting();
+    }
+
     fn sending(&self) -> transport::Sending {
         transport::Sending::Gathered(
             "one PUBLISH packet carries the whole body, its remaining length counted first",
         )
+    }
+
+    fn taking(&self) -> transport::Taking {
+        transport::Taking::Whole("one PUBLISH packet carries the whole body")
     }
 
     /// Publish on the client kept for the broker, connected on the first
@@ -297,9 +306,12 @@ impl Transport for MqttTransport {
         let bytes: &[u8] = &outgoing.gather()?;
         let named = Target::under(Self::SCHEMES, target);
         let (broker, topic) = destination::on_server(target, named, (&self.broker, &self.topic));
+        // Two connections presenting one configured identifier would let go
+        // of each other's, so its sends take turns on the one it keeps.
+        let _turn = self.client_id.is_some().then(|| self.turn.locked());
         self.clients.exchange(
             broker,
-            || Client::connect(broker, &self.presented(Side::Send)?, self.timeout),
+            || self.connect_to(broker),
             |client| client.publish(topic, bytes, self.qos),
         )
     }
@@ -336,53 +348,12 @@ fn answering(subscriptions: &Pool<Client>, broker: &str, id: u16) -> Acknowledge
     })
 }
 
-#[cfg(feature = "default")]
-impl MqttTransport {
-    /// Both ends on this machine: an ephemeral local port, the loopback
-    /// timeout, one topic called `probe`.
-    #[must_use]
-    pub fn loopback() -> Self {
-        Self::new("127.0.0.1:0", "probe").timing_out_after(LOOPBACK_TIMEOUT)
-    }
-}
-
-#[cfg(feature = "default")]
-impl Accepting for MqttTransport {
-    fn take_one(self, listener: &TcpListener) -> Result<Taken> {
-        let mut session = self.accept_one(listener)?;
-        session
-            .next_publish()?
-            .ok_or_else(|| protocol_error("the client disconnected without publishing"))
-    }
-}
-
-#[cfg(feature = "default")]
-impl Loopback for MqttTransport {
-    fn arrival_identity(&self) -> ArrivalIdentity {
-        ArrivalIdentity::Unnamed(
-            "the broker delivers it and names no sender; the peer is the broker",
-        )
-    }
-
-    fn far_end(&self) -> Result<Box<dyn FarEnd>> {
-        Ok(Box::new(Listening::new(self.clone(), self.bind()?)))
-    }
-
-    /// A fresh client to `address`, publishing at this transport's `QoS` on
-    /// its topic, and the publish acknowledged before it returns.
-    fn send_to(&self, address: &str, payload: &[u8]) -> Result<()> {
-        Self {
-            broker: address.to_string(),
-            ..self.clone()
-        }
-        .send(&format!("mqtt://{address}/{}", self.topic), payload)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::assert_matches;
+    use transport::error::TransportError;
+    use transport::loopback::Loopback;
     use transport::payload::{edge_payloads, sized_payloads};
     use xcore::settings::Applies;
 
@@ -401,7 +372,10 @@ mod tests {
         assert_eq!(built.topic, "plant/+/temperature");
         assert_eq!(built.qos, 0);
         assert_eq!(
-            built.presented(Side::Receive).expect("presented").client_id,
+            built
+                .presented(Side::Receive, "broker:1883")
+                .expect("presented")
+                .client_id,
             "line-4"
         );
         assert_eq!(built.timeout, Some(secs(5)));
@@ -411,9 +385,15 @@ mod tests {
         assert!(refused.message.contains("\"topic\""), "{refused}");
         let derived =
             MqttTransport::open("broker:1883", Applies::Send, &given[..1]).expect("built");
-        assert_eq!(
-            derived.presented(Side::Send).expect("presented").client_id,
-            client_id::derived(Side::Send, "broker:1883", "plant/+/temperature")
+        let presented = || {
+            derived
+                .presented(Side::Send, "broker:1883")
+                .expect("presented")
+        };
+        assert_ne!(
+            presented().client_id,
+            presented().client_id,
+            "a connection each"
         );
     }
 
@@ -421,14 +401,13 @@ mod tests {
     fn a_client_publishes_to_a_session_and_is_acknowledged() {
         let far_end = MqttTransport::new("127.0.0.1:0", "probe").timing_out_after(secs(2));
         let (listener, address) = far_end.bind().expect("binding");
-        let publisher = client_id::derived(Side::Send, &address, "probe");
         let sender = std::thread::spawn(move || {
             let near = MqttTransport::new(address.clone(), "probe").timing_out_after(secs(2));
             near.send("sensor/1", b"21.5")?;
             near.send(&format!("mqtt://{address}/sensor/2"), b"")
         });
         let mut session = far_end.accept_one(&listener).expect("accepting");
-        assert_eq!(session.client_id(), publisher);
+        assert!(session.client_id().starts_with("xmips"), "derived for it");
         let first = session.next_publish().expect("first").expect("one");
         assert_eq!(first.bytes, b"21.5");
         assert!(first.origin_uri.ends_with("/sensor/1?qos=1"));
@@ -437,6 +416,25 @@ mod tests {
         assert!(second.origin_uri.ends_with("/sensor/2?qos=1"));
         assert_eq!(second.bytes, [] as [u8; 0]);
         sender.join().expect("thread").expect("sending");
+    }
+
+    #[test]
+    fn sends_side_by_side_under_a_configured_identifier_share_one_connection() {
+        let far_end = MqttTransport::new("127.0.0.1:0", "probe").timing_out_after(secs(5));
+        let (listener, address) = far_end.bind().expect("binding");
+        let mut near = MqttTransport::new(address, "probe").timing_out_after(secs(5));
+        near.client_id = Some("line-4".to_string());
+        let senders = [near.clone(), near.clone()]
+            .map(|near| std::thread::spawn(move || near.send("sensor/1", b"21.5")));
+        let mut session = far_end.accept_one(&listener).expect("accepting");
+        assert_eq!(session.client_id(), "line-4");
+        for _ in &senders {
+            session.next_publish().expect("publish").expect("one");
+        }
+        for sender in senders {
+            sender.join().expect("thread").expect("sent");
+        }
+        assert_eq!(near.clients.opened(), 1);
     }
 
     #[test]
@@ -499,10 +497,14 @@ mod tests {
         let far_end = MqttTransport::new("127.0.0.1:0", "probe").timing_out_after(secs(2));
         let (listener, address) = far_end.bind().expect("binding");
         let receiver = std::thread::spawn(move || {
-            MqttTransport::new(address, "sensor/#")
+            let near = MqttTransport::new(address, "sensor/#")
                 .at_qos(0)
-                .timing_out_after(secs(2))
-                .receive()
+                .timing_out_after(secs(2));
+            let mut arrived = near.receive()?;
+            while arrived.len() < 2 {
+                arrived.extend(near.receive()?);
+            }
+            Ok::<_, TransportError>(arrived)
         });
         let mut session = far_end.accept_one(&listener).expect("accepting");
         assert_eq!(
@@ -519,6 +521,26 @@ mod tests {
         assert!(arrived[1].origin_uri.ends_with("/sensor/2?qos=0"));
         let first = arrived.into_iter().next().expect("first");
         assert_eq!(first.taken().expect("taken").bytes, b"first");
+    }
+
+    #[test]
+    fn a_lone_delivery_is_handed_on_and_a_stop_ends_the_wait_for_the_next() {
+        let far_end = MqttTransport::new("127.0.0.1:0", "probe").timing_out_after(secs(5));
+        let (listener, address) = far_end.bind().expect("binding");
+        // No timeout: a receive that waits waits for good.
+        let near = MqttTransport::new(address, "sensor/#");
+        let receiving = near.clone();
+        let (taken, told) = std::sync::mpsc::channel();
+        let receiver = std::thread::spawn(move || {
+            taken.send(receiving.receive()?.len()).expect("told");
+            receiving.receive().map(|arrived| arrived.len())
+        });
+        let mut session = far_end.accept_one(&listener).expect("accepting");
+        session.next_event().expect("event").expect("subscribed");
+        session.deliver("sensor/1", b"lone").expect("delivered");
+        assert_eq!(told.recv().expect("handed on"), 1);
+        near.stop_waiting();
+        assert_eq!(receiver.join().expect("thread").expect("ended"), 0);
     }
 
     #[test]
@@ -541,7 +563,7 @@ mod tests {
                     arrived.push(one.taken()?.bytes);
                 }
             }
-            Ok::<_, transport::TransportError>(arrived)
+            Ok::<_, TransportError>(arrived)
         });
         let subscribed = |session: &mut Session| {
             let event = session.next_event().expect("subscribed");
@@ -567,23 +589,18 @@ mod tests {
     fn a_qos_1_delivery_is_pubacked_when_accepted_or_refused_and_sent_again_when_failed() {
         let far_end = MqttTransport::new("127.0.0.1:0", "probe").timing_out_after(secs(5));
         let (listener, address) = far_end.bind().expect("binding");
-        let subscriber = client_id::derived(Side::Receive, &address, "sensor/#");
-        let near =
-            MqttTransport::new(address, "sensor/#").timing_out_after(Duration::from_millis(200));
+        let subscriber = client_id::receiving(None, "", &address, "sensor/#");
+        let near = MqttTransport::new(address, "sensor/#").timing_out_after(secs(5));
         let receiving = near.clone();
         let receiver = std::thread::spawn(move || {
-            let mut arrived = receiving.receive()?.into_iter();
-            let one = arrived.next().expect("one");
+            let next = || transport::arrived::next_arrival(receiving.receive_up_to(1)?, "came");
+            let one = next()?;
             assert!(one.defers(), "QoS 1 waits for the cycle");
             let one = one.taken()?;
-            arrived
-                .next()
-                .expect("two")
-                .refused(transport::Refusal::Unacceptable)?;
-            arrived.next().expect("three").failed()?;
+            next()?.refused(transport::Refusal::Unacceptable)?;
+            next()?.failed()?;
             // The next receive reconnects to the kept session.
-            let again = transport::arrived::next_arrival(receiving.receive()?, "sent again")?;
-            Ok::<_, transport::TransportError>((one, again.taken()?))
+            Ok::<_, TransportError>((one, next()?.taken()?))
         });
         let mut session = far_end.accept_one(&listener).expect("accepting");
         assert_eq!(session.client_id(), subscriber, "the receive side's own");
@@ -634,7 +651,7 @@ mod tests {
     #[test]
     fn a_receive_keeps_the_session_its_client_id_names() {
         let named = MqttTransport::new("127.0.0.1:0", "probe")
-            .presented(Side::Receive)
+            .presented(Side::Receive, "127.0.0.1:0")
             .expect("presented");
         for (presented, clean) in [(named, false), (Presented::default(), true)] {
             let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -701,7 +718,7 @@ mod tests {
     fn the_password_is_the_locations_secret_read_at_each_connection() {
         use transport::secured::Kept;
         use xcore::SecretKind;
-        let kept = std::sync::Arc::new(Kept::default());
+        let kept = Arc::new(Kept::default());
         let far_end = MqttTransport::new("127.0.0.1:0", "probe").timing_out_after(secs(5));
         let (listener, address) = far_end.bind().expect("binding");
         let near = located(&address, Applies::Send, Some("party"))
@@ -771,7 +788,7 @@ mod tests {
     #[test]
     fn a_receive_presents_the_secret_and_without_one_the_user_name_goes_alone() {
         use transport::secured::Kept;
-        let kept = std::sync::Arc::new(Kept::default());
+        let kept = Arc::new(Kept::default());
         let drawn = Kept::drawn();
         kept.set("example.mqtt", xcore::SecretKind::Password, &drawn);
         let subscribed = Some(Event::Subscribed(vec!["probe".to_string()]));
@@ -803,6 +820,52 @@ mod tests {
         assert_eq!(alone.0, Some(Login::new("party", "")));
         let nobody = presents(|address| located(address, Applies::Receive, None).receive());
         assert_eq!(nobody, (None, subscribed));
+    }
+
+    /// Two nodes running one Location that shares its subscription, and
+    /// another Location beside them: what each subscribes to and presents.
+    #[test]
+    fn nodes_running_one_shared_location_are_one_group_and_each_a_client_of_its_own() {
+        use xcore::settings::{Given, given};
+        let shared = ("shared".to_string(), Given::Boolean(true));
+        let asked = |node: &str, location: &str| {
+            let built = MqttTransport::open(
+                "broker:1883",
+                Applies::Receive,
+                &[given("topic", "probe"), shared.clone()],
+            )
+            .and_then(|built| built.on_node(&NodeStart::next(transport::NodeLocation::new(node))))
+            .expect("built")
+            .at_location(location);
+            let presented = built.presented(Side::Receive, "broker:1883");
+            let client = presented.expect("nothing to read").client_id;
+            (built.filter().into_owned(), client)
+        };
+        let (one, two, other) = (asked("n1", "A"), asked("n2", "A"), asked("n1", "B"));
+        assert!(one.0.starts_with("$share/") && one.0.ends_with("/probe"));
+        assert_eq!(one.0, two.0, "one group");
+        assert_ne!(one.1, two.1, "each node its own connection");
+        assert_ne!(
+            one.0, other.0,
+            "another Location receives every message too"
+        );
+        assert_ne!(one.1, other.1);
+        let twice = [given("topic", "$share/g/probe"), shared];
+        let refused =
+            MqttTransport::open("broker:1883", Applies::Receive, &twice).expect_err("shared twice");
+        assert!(refused.message.contains("shared subscription"), "{refused}");
+        let (_, subscribed) = presents(|address| {
+            let settings = [
+                given("topic", "probe"),
+                given("timeout", "2s"),
+                twice[1].clone(),
+            ];
+            MqttTransport::open(address, Applies::Receive, &settings)
+                .expect("built")
+                .at_location("A")
+                .receive()
+        });
+        assert_eq!(subscribed, Some(Event::Subscribed(vec![one.0])));
     }
 
     #[test]
@@ -839,7 +902,7 @@ mod tests {
 
     #[test]
     fn a_secret_named_without_a_user_name_is_refused() {
-        let kept = std::sync::Arc::new(transport::secured::Kept::default());
+        let kept = Arc::new(transport::secured::Kept::default());
         let refused = located("broker:1883", Applies::Send, None)
             .presenting(kept.presenting("example.mqtt"))
             .expect_err("no user name");
@@ -880,5 +943,26 @@ mod tests {
 
     fn secs(n: u64) -> Duration {
         Duration::from_secs(n)
+    }
+
+    #[test]
+    fn a_connection_is_made_in_tls_where_the_location_asks() {
+        use xcore::settings::{Given, given};
+        let far_end = MqttTransport::new("127.0.0.1:0", "probe").timing_out_after(secs(2));
+        let (listener, address) = far_end.bind().expect("binding");
+        let (guarded, trust) = transport::connected::behind_tls(&address, 0).expect("in TLS");
+        let settings = [
+            given("topic", "probe"),
+            ("tls".to_string(), Given::Boolean(true)),
+            given("timeout", "2s"),
+        ];
+        let mut near = MqttTransport::open(&guarded, Applies::Send, &settings).expect("built");
+        assert!(near.guard.is_some(), "tls is read");
+        near.guard = Some(trust);
+        let sender = std::thread::spawn(move || near.send("probe", b"sealed"));
+        let mut session = far_end.accept_one(&listener).expect("accepting");
+        let sent = session.next_publish().expect("published").expect("one");
+        assert_eq!(sent.bytes, b"sealed");
+        sender.join().expect("thread").expect("sent");
     }
 }

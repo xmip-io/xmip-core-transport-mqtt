@@ -1,12 +1,16 @@
 //! The client's side of one connection to a broker.
 
 use std::borrow::Cow;
-use std::net::{Shutdown, TcpStream};
+use std::collections::VecDeque;
+use std::io::BufReader;
+use std::net::Shutdown;
 use std::time::Duration;
 
+use transport::connected::{self, ClientSettings, Reading, Writing};
 use transport::error::{Result, protocol_error};
 use transport::pool::{Pooled, alive};
-use transport::{Login, Zeroizing, socket};
+use transport::subscription::Subscribed;
+use transport::{Login, Zeroizing};
 
 use crate::packet::{Packet, Publish, read, write};
 
@@ -25,8 +29,12 @@ pub struct Presented {
 /// keep-alive, so an idle client is never timed out.
 #[derive(Debug)]
 pub struct Client {
-    stream: TcpStream,
+    reader: BufReader<Reading>,
+    writer: Writing,
     next_id: u16,
+    /// What the broker delivered before it answered SUBSCRIBE: a kept
+    /// session's, sent again as this client reconnects (3.1.1, 3.8.4).
+    ahead: VecDeque<Publish<'static>>,
 }
 
 impl Client {
@@ -36,7 +44,7 @@ impl Client {
     /// # Errors
     /// Where the broker refused the connection or could not be reached.
     pub fn connect(broker: &str, presented: &Presented, timeout: Option<Duration>) -> Result<Self> {
-        Self::open(broker, presented, timeout, true)
+        Self::secured(broker, presented, timeout, None)
     }
 
     /// Connect to `broker` keeping the session the client id names, where
@@ -51,20 +59,44 @@ impl Client {
         presented: &Presented,
         timeout: Option<Duration>,
     ) -> Result<Self> {
-        Self::open(broker, presented, timeout, presented.client_id.is_empty())
+        Self::open(
+            broker,
+            presented,
+            (timeout, None),
+            presented.client_id.is_empty(),
+        )
     }
 
-    fn open(
+    /// [`Client::connect`], in TLS as `guard` says where there is one: the
+    /// login is said once the broker's certificate is checked.
+    ///
+    /// # Errors
+    /// As [`Client::connect`], and where TLS could not be agreed.
+    pub fn secured(
         broker: &str,
         presented: &Presented,
         timeout: Option<Duration>,
+        guard: Option<&ClientSettings>,
+    ) -> Result<Self> {
+        Self::open(broker, presented, (timeout, guard), true)
+    }
+
+    pub(crate) fn open(
+        broker: &str,
+        presented: &Presented,
+        (timeout, guard): (Option<Duration>, Option<&ClientSettings>),
         clean_session: bool,
     ) -> Result<Self> {
-        let stream = socket::connect_tcp(broker, timeout)?;
-        let mut client = Self { stream, next_id: 0 };
+        let (reader, writer) = connected::connect(broker, timeout, guard)?;
+        let mut client = Self {
+            reader,
+            writer,
+            next_id: 0,
+            ahead: VecDeque::new(),
+        };
         let login = presented.login.as_ref();
         write(
-            &mut client.stream,
+            &mut client.writer,
             &Packet::Connect {
                 client_id: presented.client_id.clone(),
                 clean_session,
@@ -75,7 +107,7 @@ impl Client {
                 keep_alive: 0,
             },
         )?;
-        match read(&mut client.stream)? {
+        match read(&mut client.reader)? {
             Some(Packet::ConnAck { code: 0, .. }) => Ok(client),
             Some(Packet::ConnAck { code, .. }) => Err(protocol_error(format!(
                 "the broker refused the connection with code {code}"
@@ -91,7 +123,7 @@ impl Client {
     pub fn publish(&mut self, topic: &str, payload: &[u8], qos: u8) -> Result<()> {
         let id = (qos > 0).then(|| self.take_id());
         write(
-            &mut self.stream,
+            &mut self.writer,
             &Packet::Publish(Publish {
                 topic: Cow::Borrowed(topic),
                 qos,
@@ -113,26 +145,31 @@ impl Client {
     }
 
     /// Subscribe to `filter` at `qos`, waiting for the SUBACK.
+    /// What the broker delivers before it is kept for
+    /// [`Client::next_publish`].
     ///
     /// # Errors
     /// Where the broker refused the subscription or went away.
     pub fn subscribe(&mut self, filter: &str, qos: u8) -> Result<()> {
         let id = self.take_id();
         write(
-            &mut self.stream,
+            &mut self.writer,
             &Packet::Subscribe {
                 id,
                 filters: vec![(filter.to_string(), qos)],
             },
         )?;
-        match self.read_while_serving()? {
-            Some(Packet::SubAck { id: acked, codes }) if acked == id => {
-                if codes.first().is_some_and(|c| *c == 0x80) {
-                    return Err(protocol_error(format!("the broker refused {filter}")));
+        loop {
+            match self.read_while_serving()? {
+                Some(Packet::Publish(early)) => self.ahead.push_back(early),
+                Some(Packet::SubAck { id: acked, codes }) if acked == id => {
+                    if codes.first().is_some_and(|c| *c == 0x80) {
+                        return Err(protocol_error(format!("the broker refused {filter}")));
+                    }
+                    return Ok(());
                 }
-                Ok(())
+                _ => return Err(protocol_error("the broker did not answer SUBSCRIBE")),
             }
-            _ => Err(protocol_error("the broker did not answer SUBSCRIBE")),
         }
     }
 
@@ -143,6 +180,9 @@ impl Client {
     /// # Errors
     /// Where the connection broke, or nothing arrived before the timeout.
     pub fn next_publish(&mut self) -> Result<Option<Publish<'static>>> {
+        if let Some(early) = self.ahead.pop_front() {
+            return Ok(Some(early));
+        }
         match self.read_while_serving()? {
             Some(Packet::Publish(publish)) => Ok(Some(publish)),
             _ => Ok(None),
@@ -155,7 +195,7 @@ impl Client {
     /// # Errors
     /// Where the broker went away.
     pub fn puback(&mut self, id: u16) -> Result<()> {
-        write(&mut self.stream, &Packet::PubAck(id))
+        write(&mut self.writer, &Packet::PubAck(id))
     }
 
     /// Close the connection without DISCONNECT, so the broker keeps what
@@ -166,14 +206,14 @@ impl Client {
             clippy::let_underscore_must_use,
             reason = "a connection the broker already closed is let go all the same"
         )]
-        let _ = self.stream.shutdown(Shutdown::Both);
+        let _ = self.writer.socket().shutdown(Shutdown::Both);
     }
 
     /// Read the next packet that is not a ping, answering the pings.
     fn read_while_serving(&mut self) -> Result<Option<Packet<'static>>> {
         loop {
-            match read(&mut self.stream)? {
-                Some(Packet::PingReq) => write(&mut self.stream, &Packet::PingResp)?,
+            match read(&mut self.reader)? {
+                Some(Packet::PingReq) => write(&mut self.writer, &Packet::PingResp)?,
                 Some(Packet::PingResp) => {}
                 Some(Packet::Disconnect) | None => return Ok(None),
                 other => return Ok(other),
@@ -190,6 +230,16 @@ impl Client {
 impl Pooled for Client {
     /// While the broker has not closed the connection.
     fn usable(&mut self) -> bool {
-        alive(&self.stream)
+        alive(self.writer.socket())
+    }
+}
+
+impl Subscribed for Client {
+    fn more(&mut self) -> bool {
+        !self.ahead.is_empty() || connected::come(&mut self.reader)
+    }
+
+    fn reads(&self) -> Result<net::reads::Reads> {
+        connected::reads(&self.reader)
     }
 }

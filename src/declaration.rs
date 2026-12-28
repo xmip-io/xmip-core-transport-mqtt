@@ -1,7 +1,7 @@
 //! This technology's declaration: the transport guide's "The declaration",
 //! `module/core/capability/transport/doc/adding-a-transport.md`.
 
-use xcore::settings::{Applies, Kind, Presence, Setting, Settings};
+use xcore::settings::{Applies, Fixed, Kind, Presence, Setting, Settings};
 
 /// Every setting a Location takes beyond its address, the broker,
 /// `host:1883`, both sides connect to. The password is the secret the
@@ -27,11 +27,21 @@ pub const SETTINGS: &Settings = &Settings {
             applies: Applies::Both,
         },
         Setting {
+            name: "shared",
+            kind: Kind::Boolean,
+            presence: Presence::Default(Fixed::Boolean(false)),
+            meaning: "Share one subscription between every node running this Location, so each \
+                      message goes to one of them, on a broker that offers shared \
+                      subscriptions; a broker sends no retained message to one. Every node \
+                      receives every message when left out.",
+            applies: Applies::Receive,
+        },
+        Setting {
             name: "client_id",
             kind: Kind::Text,
             presence: Presence::Optional,
-            meaning: "The client identifier this Location presents; derived from the \
-                      broker address, the topic and the side when left out.",
+            meaning: "The client identifier this Location presents, on one node alone; \
+                      derived for each connection when left out.",
             applies: Applies::Both,
         },
         Setting {
@@ -42,10 +52,13 @@ pub const SETTINGS: &Settings = &Settings {
                       secret.",
             applies: Applies::Both,
         },
+        transport::TLS,
+        transport::TLS_NAME,
         transport::configured::timeout(
             Applies::Both,
             None,
-            "How long a peer that stops mid-packet is waited on, and a quiet broker.",
+            "How long a peer that stops mid-packet is waited on, and how long a \
+             receive waits for a first message; unbounded when left out.",
         ),
     ],
 };
