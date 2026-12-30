@@ -98,7 +98,7 @@ at QoS 1 with `Session::deliver_at_least_once`.
   MQTT 3.1.1 sends no password without a user name (section 3.1.2.9), so a
   Location that names its own secret and no `username` is refused as the node
   starts. A Party's identity goes out only in a build that links
-  [xmip-core-authenticate-password](https://github.com/xmip-io/xmip-core-authenticate-password)'s
+  [xmip-core-identity-password](https://github.com/xmip-io/xmip-core-identity-password)'s
   presenter, which the root's `transport-mqtt` feature does (ADR-0019,
   amendment 2026-12-05).
 - **The far end.** `Session::login` is the login a client's CONNECT carried,
